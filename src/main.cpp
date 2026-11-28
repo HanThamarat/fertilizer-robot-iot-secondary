@@ -16,6 +16,7 @@ Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40, Wire);
 unsigned long lastConnectAttempt = 0;
 const unsigned long RECONNECT_INTERVAL = 2000;
 
+// ---- Motor control ----
 // Front motor pins
 const int fenaPin = 23;
 const int fin1Pin = 15;  // H-Bridge input pins
@@ -33,9 +34,27 @@ const int bin3Pin = 21;  // H-Bridge pins for second motor
 const int bin4Pin = 22;
 
 // Motor speed (PWM on ENA/ENB, 0-255)
-const int FULL_SPEED = 170;  // normal driving speed (max 255)
-const int TURN_SPEED = 70;   // speed of the inner side while turning (lower = sharper turn)
+const int FULL_SPEED = 150;  // normal driving speed (max 255)
+const int TURN_SPEED = 0;          // inner side while turning (0 = stop that side, sharper turn)
+const int TURN_OUTER_SPEED = 220;  // outer side while turning (higher = more push to swing the robot)
 const int SPIN_SPEED = 140;  // speed when turning on the spot (robot stopped + left/right)
+
+// Soft start / soft stop: speed changes a little at a time instead of jumping
+const int MIN_SPEED = 80;                      // lowest PWM where ALL 4 motors turn (raise if one starts late)
+const int RAMP_UP_STEP = 5;                    // PWM added per step when speeding up
+const int RAMP_DOWN_STEP = 4;                  // PWM removed per step when slowing down
+const unsigned long RAMP_INTERVAL = 30;        // ms between steps
+                                               // start: 80 -> 150 ~0.4 s, stop: 150 -> 80 ~0.55 s
+int currentLeftSpeed = 0;                      // what the motors get right now
+int currentRightSpeed = 0;
+int currentLeftDir = 0;
+int currentRightDir = 0;
+int targetLeftSpeed = 0;                       // what the buttons ask for
+int targetRightSpeed = 0;
+int targetLeftDir = 0;
+int targetRightDir = 0;
+bool rampActive = false;
+unsigned long lastRampStep = 0;
 
 // Assumed sides (swap if the robot turns the wrong way):
 //   fena + fin1/fin2 = front LEFT,  fenb + fin3/fin4 = front RIGHT
@@ -64,6 +83,11 @@ int camPanAngle = CAM_START_ANGLE;
 int camTiltAngle = CAM_START_ANGLE;
 unsigned long lastCamStep = 0;
 
+// Truck door servo on the PCA9685 (truck-door/1: true = open, false = close)
+const uint8_t TRUCK_CH = 2;
+const int TRUCK_CLOSE_ANGLE = 0;   // adjust to your door
+const int TRUCK_OPEN_ANGLE = 90;   // adjust to your door
+
 // Moves the camera a little while a direction is held (swap the +/- if a direction is reversed)
 void updateCamera() {
   if (millis() - lastCamStep < CAM_STEP_INTERVAL) return;
@@ -89,13 +113,23 @@ void updateCamera() {
 }
 
 // dir: 1 = forward, -1 = backward, 0 = stop  (same pin levels as the '-' / '+' test below)
+// Flip a motor here if it spins the wrong way (instead of swapping its wires)
+const bool FRONT_LEFT_REVERSED = true;
+const bool FRONT_RIGHT_REVERSED = true;
+const bool BACK_LEFT_REVERSED = true;
+const bool BACK_RIGHT_REVERSED = true;
+
+void writeMotorDir(int pinA, int pinB, int dir, bool reversed) {
+  if (reversed) dir = -dir;
+  digitalWrite(pinA, dir > 0 ? HIGH : LOW);
+  digitalWrite(pinB, dir < 0 ? HIGH : LOW);
+}
+
 void setDirection(int leftDir, int rightDir) {
-  int la = leftDir > 0 ? HIGH : LOW,  lb = leftDir < 0 ? HIGH : LOW;
-  int ra = rightDir > 0 ? HIGH : LOW, rb = rightDir < 0 ? HIGH : LOW;
-  digitalWrite(fin1Pin, la); digitalWrite(fin2Pin, lb);   // front left
-  digitalWrite(bin1Pin, la); digitalWrite(bin2Pin, lb);   // back left
-  digitalWrite(fin3Pin, ra); digitalWrite(fin4Pin, rb);   // front right
-  digitalWrite(bin3Pin, ra); digitalWrite(bin4Pin, rb);   // back right
+  writeMotorDir(fin1Pin, fin2Pin, leftDir, FRONT_LEFT_REVERSED);    // front left
+  writeMotorDir(bin1Pin, bin2Pin, leftDir, BACK_LEFT_REVERSED);     // back left
+  writeMotorDir(fin3Pin, fin4Pin, rightDir, FRONT_RIGHT_REVERSED);  // front right
+  writeMotorDir(bin3Pin, bin4Pin, rightDir, BACK_RIGHT_REVERSED);   // back right
 }
 
 void setSpeed(int leftSpeed, int rightSpeed) {
@@ -103,11 +137,71 @@ void setSpeed(int leftSpeed, int rightSpeed) {
   analogWrite(benaPin, leftSpeed);
   analogWrite(fenbPin, rightSpeed);
   analogWrite(benbPin, rightSpeed);
+  currentLeftSpeed = leftSpeed;
+  currentRightSpeed = rightSpeed;
 }
 
+// Stops at once (used on boot and when the master is lost)
 void stopMotors() {
+  rampActive = false;
+  targetLeftSpeed = targetRightSpeed = 0;
+  targetLeftDir = targetRightDir = 0;
+  currentLeftDir = currentRightDir = 0;
   setDirection(0, 0);
   setSpeed(0, 0);
+}
+
+// Moves one side's speed one step toward what it should be
+int rampStep(int current, int target) {
+  if (target == 0) {                                   // slowing to a stop
+    int next = current - RAMP_DOWN_STEP;
+    return next < MIN_SPEED ? 0 : next;                // below MIN_SPEED the motors stall, so cut
+  }
+  if (current == 0) return min(MIN_SPEED, target);     // start every motor together at MIN_SPEED
+  if (current < target) return min(current + RAMP_UP_STEP, target);
+  if (current > target) return max(current - RAMP_DOWN_STEP, target);
+  return current;
+}
+
+// Called every loop: moves both sides toward the target at the same moment so they stay in sync
+void updateMotorRamp() {
+  if (!rampActive) return;
+  if (millis() - lastRampStep < RAMP_INTERVAL) return;
+  lastRampStep = millis();
+
+  // A side that must change direction slows to 0 first, then turns the other way
+  int wantLeft = (currentLeftDir != targetLeftDir && currentLeftSpeed > 0) ? 0 : targetLeftSpeed;
+  int wantRight = (currentRightDir != targetRightDir && currentRightSpeed > 0) ? 0 : targetRightSpeed;
+
+  int left = rampStep(currentLeftSpeed, wantLeft);
+  int right = rampStep(currentRightSpeed, wantRight);
+
+  // Only switch direction pins on a side that is stopped
+  int leftDir = currentLeftSpeed == 0 ? targetLeftDir : currentLeftDir;
+  int rightDir = currentRightSpeed == 0 ? targetRightDir : currentRightDir;
+  if (left == 0 && targetLeftSpeed == 0) leftDir = 0;     // fully stopped: release the pins
+  if (right == 0 && targetRightSpeed == 0) rightDir = 0;
+  if (leftDir != currentLeftDir || rightDir != currentRightDir) {
+    currentLeftDir = leftDir;
+    currentRightDir = rightDir;
+    setDirection(currentLeftDir, currentRightDir);
+  }
+  setSpeed(left, right);  // all 4 enable pins written together
+
+  if (left == targetLeftSpeed && right == targetRightSpeed &&
+      currentLeftDir == targetLeftDir && currentRightDir == targetRightDir) {
+    rampActive = false;
+    if (left == 0 && right == 0) Serial.println("Motors stopped");
+  }
+}
+
+// Sets where the motors should go; updateMotorRamp() gets them there gradually
+void setTarget(int leftDir, int rightDir, int leftSpeed, int rightSpeed) {
+  targetLeftDir = leftSpeed > 0 ? leftDir : 0;
+  targetRightDir = rightSpeed > 0 ? rightDir : 0;
+  targetLeftSpeed = leftSpeed;
+  targetRightSpeed = rightSpeed;
+  rampActive = true;
 }
 
 // Work out motor output from the buttons that are held
@@ -118,27 +212,30 @@ void updateMovement() {
 
   if (dir == 0) {
     if (turnLeft && !turnRight) {          // stopped + left: spin on the spot to the left
-      setDirection(-1, 1);
-      setSpeed(SPIN_SPEED, SPIN_SPEED);
+      setTarget(-1, 1, SPIN_SPEED, SPIN_SPEED);
       Serial.println("Spin left");
     } else if (turnRight && !turnLeft) {   // stopped + right: spin on the spot to the right
-      setDirection(1, -1);
-      setSpeed(SPIN_SPEED, SPIN_SPEED);
+      setTarget(1, -1, SPIN_SPEED, SPIN_SPEED);
       Serial.println("Spin right");
     } else {
-      stopMotors();
-      Serial.println("Stop motors");
+      setTarget(0, 0, 0, 0);               // slow down to a stop
+      Serial.println("Slowing down");
     }
     return;
   }
 
   int leftSpeed = FULL_SPEED;
   int rightSpeed = FULL_SPEED;
-  if (turnLeft && !turnRight) leftSpeed = TURN_SPEED;    // slow left side -> turn left
-  if (turnRight && !turnLeft) rightSpeed = TURN_SPEED;   // slow right side -> turn right
+  if (turnLeft && !turnRight) {          // turn left: ease off the left side, push harder on the right
+    leftSpeed = TURN_SPEED;
+    rightSpeed = TURN_OUTER_SPEED;
+  }
+  if (turnRight && !turnLeft) {          // turn right: ease off the right side, push harder on the left
+    rightSpeed = TURN_SPEED;
+    leftSpeed = TURN_OUTER_SPEED;
+  }
 
-  setDirection(dir, dir);
-  setSpeed(leftSpeed, rightSpeed);
+  setTarget(dir, dir, leftSpeed, rightSpeed);
   Serial.printf("%s  left=%d right=%d\n", dir > 0 ? "Forward" : "Backward", leftSpeed, rightSpeed);
 }
 
@@ -209,6 +306,14 @@ void handleCommand(const String& cmd) {
     return;
   }
 
+  if (device.endsWith("/truck-door")) {
+    if (channel == 1) {
+      setServoAngle(pwm, TRUCK_CH, on ? TRUCK_OPEN_ANGLE : TRUCK_CLOSE_ANGLE);
+      Serial.println(on ? "Truck open" : "Truck close");
+    }
+    return;
+  }
+
   if (!device.endsWith("/movement")) return;
 
   switch (channel) {
@@ -245,10 +350,12 @@ void setup() {
   stopMotors();
 
   Serial.begin(115200);
-  wifiConnectSetup();
+  // servos first, so they get a valid position right away instead of waiting for WiFi
   servoPWMSetup(pwm);
   setServoAngle(pwm, CAM_PAN_CH, camPanAngle);
   setServoAngle(pwm, CAM_TILT_CH, camTiltAngle);
+  setServoAngle(pwm, TRUCK_CH, TRUCK_CLOSE_ANGLE);  // truck closed on boot
+  wifiConnectSetup();
 }
 
 void loop() {
@@ -286,6 +393,22 @@ void loop() {
       digitalWrite(bin4Pin,LOW);
     }
 
+    // Motor test: 1..4 spin ONE motor "forward" (uses the *_REVERSED settings), any other key stops
+    //   1 = front left, 2 = back left, 3 = front right, 4 = back right
+    //   5 = all 4 forward together (same as the dashboard forward button)
+    else if (ch >= '1' && ch <= '5')
+    {
+      stopMotors();
+      if (ch == '1') writeMotorDir(fin1Pin, fin2Pin, 1, FRONT_LEFT_REVERSED);
+      if (ch == '2') writeMotorDir(bin1Pin, bin2Pin, 1, BACK_LEFT_REVERSED);
+      if (ch == '3') writeMotorDir(fin3Pin, fin4Pin, 1, FRONT_RIGHT_REVERSED);
+      if (ch == '4') writeMotorDir(bin3Pin, bin4Pin, 1, BACK_RIGHT_REVERSED);
+      if (ch == '5') setDirection(1, 1);
+      setSpeed(FULL_SPEED, FULL_SPEED);
+      const char* names[] = {"front left", "back left", "front right", "back right", "all forward"};
+      Serial.printf("Test: %s\n", names[ch - '1']);
+    }
+
     else if (ch != '\n' && ch != '\r')
     {
       Serial.println("Stop motors");
@@ -316,4 +439,5 @@ void loop() {
   }
 
   updateCamera();
+  updateMotorRamp();
 }
